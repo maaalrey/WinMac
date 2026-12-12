@@ -68,6 +68,17 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
+// WINMAC_DRAIN_BEFORE=<hashes>:event: a drain commits without the CPU wait and the GPU orders the next
+// command buffer behind it (the committed buffer ends with encodeSignalEvent(N), the next one starts with
+// encodeWaitForEvent(N)). Used under the submit lock.
+static int drain_event_mode(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("WINMAC_DRAIN_BEFORE"); v = (e && strstr(e, ":event")) ? 1 : 0; }
+    return v;
+}
+static id<MTLSharedEvent> drain_event_obj;
+static u64 drain_event_val;
 // Every resource is untracked, so Metal orders nothing by itself: every
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
@@ -5070,14 +5081,19 @@ static NTSTATUS submit(void *p)
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
             os_unfair_lock_unlock(&residency_lock); \
             id<MTLCommandBuffer> _pre_cb = commands; \
+            id<MTLSharedEvent> _pre_dev = drain_sig_ev; \
+            u64 _pre_dval = drain_sig_ev ? drain_sig_val : 0; \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
                 if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, nil); } \
+                /* A failed buffer never ran its signal: release the wait of the next buffer. */ \
+                if (done.status == MTLCommandBufferStatusError && _pre_dev && _pre_dval && _pre_dev.signaledValue < _pre_dval) _pre_dev.signaledValue = _pre_dval; \
                 if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                     && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
+            if (drain_sig_ev) { [_pre_cb encodeSignalEvent:drain_sig_ev value:drain_sig_val]; drain_sig_used = 1; } \
             [_pre_cb commit]; \
             commands = [queue commandBufferWithUnretainedReferences]; \
         } while (0)
@@ -5194,6 +5210,7 @@ static NTSTATUS submit(void *p)
             }
         }
         u64 at = 0;
+        id<MTLSharedEvent> drain_sig_ev = nil; u64 drain_sig_val = 0; int drain_sig_used = 0;
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0, adj_bar = 0;
@@ -6597,7 +6614,16 @@ static NTSTATUS submit(void *p)
                 // in ran with a stale count in the same command buffer; what was encoded is committed here first.
                 if (len != 2) { ok = 0; break; }
                 id<MTLCommandBuffer> drain_prev = commands;
+                if (!o[0] && drain_event_mode()) {
+                    if (!drain_event_obj) drain_event_obj = [device newSharedEvent];
+                    if (drain_event_obj) { drain_sig_ev = drain_event_obj; drain_sig_val = ++drain_event_val; drain_sig_used = 0; }
+                }
                 FLUSH_PRE_MFX();
+                if (drain_sig_ev) {
+                    // The signal is encoded on the committed buffer, so this wait can always be satisfied.
+                    if (drain_prev != commands && drain_sig_used) [commands encodeWaitForEvent:drain_sig_ev value:drain_sig_val];
+                    drain_sig_ev = nil; drain_sig_used = 0;
+                }
                 if (o[0] && drain_prev != commands) [drain_prev waitUntilCompleted];
                 break;
             }

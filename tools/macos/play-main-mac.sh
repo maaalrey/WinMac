@@ -123,7 +123,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_BUFFER_CACHE 1
   # Distant trees and buildings no longer pop in and out: the meshlet cull 4fb41636's indirect dispatch read a stale group
   # count when the passes that fill it were in the same command buffer, so the command buffer is committed in front of it
-  # (WINMAC_DRAIN_BEFORE=<hash prefixes>[:cut], empty turns it off). ":cut" commits without waiting for the GPU (waiting
+  # (WINMAC_DRAIN_BEFORE=<hash prefixes>[:cut|:event], empty turns it off; ":event" orders the next command buffer
+  # on the GPU with no CPU wait). ":cut" commits without waiting for the GPU (waiting
   # cost three quarters of the frame rate). And the depth pyramid build 2dc60219 reads its 3x3 taps as minimum gathers
   # of 2x2 texels, so an occluder no longer hides objects behind thin gaps (WINMAC_CONSERVATIVE_HIZ, 0 turns it off).
   d WINMAC_DRAIN_BEFORE 4fb41636:cut

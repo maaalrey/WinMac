@@ -2023,10 +2023,12 @@ fn held_back(pipeline: This) -> bool {
 
 /// Whether the command buffer is committed before the indirect dispatch of
 /// `pipeline`, and whether the encoding thread then waits for the GPU: `WINMAC_DRAIN_BEFORE=<hash
-/// prefixes>[:cut]`. The group count of such a dispatch is filled in by GPU passes recorded just before it; in
+/// prefixes>[:cut|:event]`. The group count of such a dispatch is filled in by GPU passes recorded just before it; in
 /// the same command buffer the dispatch ran with a stale count (measured on the meshlet cull `4fb41636`, whose
 /// draws then got no geometry in random frames: distant trees and buildings popping in a still view). Fences,
-/// events and a tracked argument buffer did not help there; ending the command buffer and waiting does.
+/// events and a tracked argument buffer inside the one command buffer did not help there; ending the command
+/// buffer and waiting does. `:cut` ends it without the wait; `:event` also has the next command buffer wait on
+/// the GPU for a shared event the ended one signals, which keeps the order without the CPU wait.
 fn drain_before(pipeline: This) -> Option<bool> {
     static RULE: std::sync::OnceLock<(Vec<String>, bool)> = std::sync::OnceLock::new();
     let (hashes, wait) = RULE.get_or_init(|| {
@@ -2034,9 +2036,11 @@ fn drain_before(pipeline: This) -> Option<bool> {
         let (list, mode) = v.split_once(':').unwrap_or((v.as_str(), ""));
         let hashes: Vec<String> = list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect();
         if !hashes.is_empty() {
-            tracing::info!(programs = ?hashes, wait = mode != "cut", "WINMAC_DRAIN_BEFORE: the command buffer is committed before these programs' indirect dispatches");
+            let name = match mode { "cut" => "cut (no wait)", "event" => "event (no CPU wait, GPU-ordered)", _ => "wait (CPU wait)" };
+            tracing::info!(programs = ?hashes, wait = mode != "cut" && mode != "event", mode = name, "WINMAC_DRAIN_BEFORE: the command buffer is committed before these programs' indirect dispatches");
         }
-        (hashes, mode != "cut")
+        // `:cut` and `:event` commit without the CPU wait; `:event` also orders the next command buffer on the GPU.
+        (hashes, mode != "cut" && mode != "event")
     });
     if hashes.is_empty() {
         return None;

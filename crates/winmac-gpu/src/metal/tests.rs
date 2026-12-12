@@ -68,6 +68,29 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// A no-wait drain between a fill and the copy of its result: the second command buffer must see the
+/// fill. Under `WINMAC_DRAIN_BEFORE=<hash>:event` this runs the signal/wait pair (the mode is read from
+/// the environment, so with it unset this is the plain `:cut` form).
+#[test]
+fn a_no_wait_drain_keeps_the_next_command_buffer_behind_the_first() {
+    let Some(m) = bridge("a_no_wait_drain_keeps_the_next_command_buffer_behind_the_first") else { return };
+    let memory = Memory::new(1 << 20);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut s = Stream::default();
+    s.fill(w.handle, 0x1_0000, 0x1_0000, 0xcd);
+    s.drain(false);
+    s.copy((w.handle, 0x1_0000), (w.handle, 0x4_0000), 0x100);
+    s.drain(false);
+    s.fill(w.handle, 0x8_0000, 0x100, 0x11);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    let b = memory.bytes();
+    assert!(b[0x4_0000..0x4_0100].iter().all(|&x| x == 0xcd), "the copy ran before the fill");
+    assert!(b[0x8_0000..0x8_0100].iter().all(|&x| x == 0x11));
+    assert_eq!(m.errors(), 0);
+    m.release(w.handle);
+}
+
 /// A buffer wrapped without residency (`WINMAC_METAL_LAZY_RESIDENCY`'s
 /// steps) is made resident before the first submission that reaches it, and
 /// the GPU's work lands in it as in any wrap; making it resident twice does
